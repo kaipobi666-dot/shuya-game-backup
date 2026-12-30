@@ -1,0 +1,79 @@
+# Codemagic 雲端打包 iOS（啵啵舒壓館）
+# 前置（一次性，在 Codemagic 後台設定）：
+# 1. 用 GitHub 帳號登入 Codemagic，加入 repo kaipobi666-dot/shuya-game
+# 2. 建立環境變數群組 app_store_credentials，放入：
+#    APP_STORE_CONNECT_PRIVATE_KEY（.p8 內容）、APP_STORE_CONNECT_KEY_IDENTIFIER、APP_STORE_CONNECT_ISSUER_ID
+#    （App Store Connect > 使用者和存取權限 > 整合 > App Store Connect API 產生）
+# 3. Team settings > codemagic.yaml settings 啟用此檔案；簽名由 Codemagic 自動管理
+workflows:
+  ios-release:
+    name: iOS Release (TestFlight)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    integrations:
+      app_store_connect: CodemagicShuya
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: org.eu.daizuo.shuya
+      vars:
+        XCODE_WORKSPACE: "capacitor/ios/App/App.xcodeproj"
+        XCODE_SCHEME: "App"
+        BUNDLE_ID: "org.eu.daizuo.shuya"
+      node: 24
+      xcode: latest
+      cocoapods: default
+    # 手動觸發 only（2026-12-15 用戶定案：雙平台更新到 v6.41 後只更新網頁版，push 不再自動打包）
+    scripts:
+      - name: Install dependencies
+        script: |
+          cd capacitor
+          npm ci || npm install
+      - name: Prepare www assets
+        script: |
+          cd capacitor
+          node scripts/prepare-www.js ../index.html
+          cp ../privacy.html www/ 2>/dev/null || true
+          for f in www/index.html www/head-uncle.glb www/head-handsome.glb www/roots-mpfb.json www/skin-uncle-diffuse.jpg www/skin-handsome-diffuse.jpg www/assets/faces.json www/assets/voice/classic-clear.mp3 www/assets/voice/gnm-clear.mp3 www/privacy.html www/about.html www/terms.html www/contact.html www/three.min.js www/GLTFLoader.js; do test -s "$f" || { echo "必備資產缺失：$f"; exit 1; }; done
+          grep -o 'v8.05.2' www/index.html | head -1
+      - name: Capacitor sync iOS
+        script: |
+          cd capacitor
+          npx cap sync ios
+          node scripts/patch-mediation.js ios
+      - name: Install CocoaPods (if Podfile exists)
+        script: |
+          if [ -f capacitor/ios/App/Podfile ]; then
+            cd capacitor/ios/App && pod install
+          else
+            echo "No Podfile (Capacitor SPM), skipping pod install"
+          fi
+      - name: Set build number
+        script: |
+          cd capacitor/ios/App
+          agvtool new-marketing-version 1.10
+          # BUILD_NUMBER+100 保留:下次 Codemagic #68 -> build 168 (>167 已送審);若 BUILD_NUMBER<=67 會 <=167 被拒,勿觸發
+          agvtool new-version -all $((BUILD_NUMBER + 100))
+      - name: Set up code signing
+        script: |
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" \
+            --type IOS_APP_STORE \
+            --create
+          keychain add-certificates
+          xcode-project use-profiles
+      - name: Build IPA
+        script: |
+          xcode-project build-ipa \
+            --project "$XCODE_WORKSPACE" \
+            --scheme "$XCODE_SCHEME"
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        # 內部測試不需要 beta review；submit_to_testflight=true 會送外部審查（缺測試資訊會失敗）
+        submit_to_testflight: false
+        # 不要填 beta_groups: Internal Testers：內部群組自動分發，
+        # 指定加入會讓 Codemagic post-processing 失敗（#64、#65 已連續兩次）

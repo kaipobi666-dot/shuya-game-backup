@@ -1,10 +1,13 @@
 name: mirror-sync
 on:
   schedule:
-    - cron: '17 19 * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -19,3 +22,16 @@ jobs:
           git add -A
           git diff --cached --quiet || git commit -m "mirror sync $(date -u +%F)"
           git push
+      - name: Compare main vs backup version.json
+        run: |
+          set -euo pipefail
+          get_v() { curl -fsS "$1?ts=$(date +%s)" | python3 -c "import sys,json;print(json.load(sys.stdin)['version'])" 2>/dev/null || echo ""; }
+          for i in $(seq 1 36); do
+            main_v=$(get_v "https://popo-shuya.pages.dev/version.json")
+            back_v=$(get_v "https://kaipobi666-dot.github.io/shuya-game-backup/version.json")
+            echo "try $i main=$main_v backup=$back_v"
+            if [ -n "$main_v" ] && [ "$main_v" = "$back_v" ]; then echo "MATCH $main_v"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::version.json mismatch main=$main_v backup=$back_v (notify Kai, check mirror/Pages deploy)"
+          exit 1
